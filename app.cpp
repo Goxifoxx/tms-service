@@ -62,7 +62,7 @@ HFONT fTitle,fH,fBody,fBold,fSmall,fKpi,fBrand,fNav;
 RECT rLoginBtn, rLogout, rNav[6];
 int  g_navCount = 6;
 const wchar_t* NAVES[6] = {L"Tableau de bord",L"Clients",L"Services",L"Commandes",L"Factures",L"Paramètres"};
-RECT rLang, rForgot; int g_lang=0;
+RECT rLang, rForgot, rClose, rMin; int g_lang=0;
 const wchar_t* LANGS[4]={L"Français",L"English",L"Español",L"Deutsch"};
 
 // ---------- helpers ----------
@@ -108,7 +108,8 @@ void drawLogo(HDC dc,int x,int y,int d){
 #define FLD_H 38
 #define BTN_H 37
 static void loginGeo(int cw,int ch,int&cx,int&W,int&y0,int&H){
-    W=imin(LG_W,cw-48); cx=(cw-W)/2; H=LG_H; y0=(ch-H)/2; if(y0<24)y0=24;
+    // frameless popup: the card fills the whole client area
+    cx=0; W=cw; y0=0; H=ch;
 }
 static void roundPath(GraphicsPath&p,int x,int y,int w,int h,int r){
     p.AddArc(x,y,r,r,180,90);p.AddArc(x+w-r,y,r,r,270,90);
@@ -144,21 +145,22 @@ static void iconLock(HDC dc,int x,int y){
 // ---------- paint login ----------
 void paintLogin(HDC dc,RECT cr){
     int cw=cr.right,ch=cr.bottom;
-    // plain very dark background (no pattern, no decoration)
-    {HBRUSH bg=CreateSolidBrush(RGB(17,17,17));FillRect(dc,&cr,bg);DeleteObject(bg);}
     int cx,W,y0,H; loginGeo(cw,ch,cx,W,y0,H);
-    int dy=(100-g_fade)*16/100; y0+=dy;   // slight rise during fade-in
-    // soft outer shadow
+    // card fills the whole (frameless, rounded) window: bordeaux top -> near black bottom
     {Graphics gg(dc);gg.SetSmoothingMode(SmoothingModeAntiAlias);
-     for(int s=14;s>=3;s-=3){GraphicsPath sh;roundPath(sh,cx-s,y0-s+10,W+2*s,H+2*s,24);
-        SolidBrush sb(Color((BYTE)7,0,0,0));gg.FillPath(&sb,&sh);} }
-    // card: subtle bordeaux (top) -> near black (bottom), discreet border
-    {Graphics gg(dc);gg.SetSmoothingMode(SmoothingModeAntiAlias);
-     GraphicsPath card; roundPath(card,cx,y0,W,H,15);
+     GraphicsPath card; roundPath(card,cx,y0,W-1,H-1,15);
      LinearGradientBrush cg(Point(cx,y0),Point(cx,y0+H),Color(255,46,18,24),Color(255,14,10,11));
      gg.FillPath(&cg,&card);
-     Pen bd(Color(32,255,255,255),1); gg.DrawPath(&bd,&card);
+     Pen bd(Color(40,255,255,255),1); gg.DrawPath(&bd,&card);
     }
+    // window controls (minimize / close) top-right
+    rMin  ={cx+W-56,8,cx+W-34,28};
+    rClose={cx+W-30,8,cx+W-8 ,28};
+    {Graphics gg(dc);gg.SetSmoothingMode(SmoothingModeAntiAlias);
+     Pen mp(Color(255,180,172,176),1.6f);mp.SetStartCap(LineCapRound);mp.SetEndCap(LineCapRound);
+     gg.DrawLine(&mp,cx+W-52,19,cx+W-40,19);                                   // minimize
+     Color xc=Color(255,220,120,126);Pen xp(xc,1.6f);xp.SetStartCap(LineCapRound);xp.SetEndCap(LineCapRound);
+     gg.DrawLine(&xp,cx+W-26,12,cx+W-14,24);gg.DrawLine(&xp,cx+W-26,24,cx+W-14,12);} // close
     // logo + subtitle
     drawLogo(dc,cx+W/2-25,y0+24,50);
     txt(dc,L"Please enter your credentials to continue.",cx,y0+84,W,22,C_TXT,fBold,DT_CENTER);
@@ -363,6 +365,24 @@ void paintDash(HDC dc,RECT cr){
     tableRow(dc,hx,row+126,hw,L"#TMS-1039",L"EP",L"Emma Petit",L"Dépannage",L"26 déc. 2026",L"Annulée",RGB(255,107,119),L"0 €");
 }
 
+// ---------- window mode ----------
+// login = frameless rounded popup sized to the card; dashboard = normal framed window
+void applyWindowMode(int dash){
+    int sw=GetSystemMetrics(SM_CXSCREEN), sh=GetSystemMetrics(SM_CYSCREEN);
+    if(dash){
+        SetWindowLongPtrW(g_hwnd,GWL_STYLE,WS_OVERLAPPEDWINDOW);
+        SetWindowRgn(g_hwnd,NULL,TRUE);
+        int w=1180,h=760;
+        SetWindowPos(g_hwnd,0,(sw-w)/2,(sh-h)/2,w,h,SWP_FRAMECHANGED|SWP_NOZORDER);
+    }else{
+        SetWindowLongPtrW(g_hwnd,GWL_STYLE,WS_POPUP);
+        int w=LG_W,h=LG_H;
+        SetWindowPos(g_hwnd,0,(sw-w)/2,(sh-h)/2,w,h,SWP_FRAMECHANGED|SWP_NOZORDER);
+        HRGN rg=CreateRoundRectRgn(0,0,w+1,h+1,16,16);SetWindowRgn(g_hwnd,rg,TRUE);
+    }
+    ShowWindow(g_hwnd,SW_SHOW);
+}
+
 // ---------- login flow ----------
 void startFadeIn(){            // animate card appearance
     g_fade=0;
@@ -374,7 +394,7 @@ void validateLogin(){         // real credential check (unchanged auth logic)
     GetWindowTextW(g_edEmail,e,128);GetWindowTextW(g_edPass,p,128);
     if(wcscmp(e,L"admin")==0 && wcscmp(p,L"azerty123")==0){
         g_screen=1;g_focus=0;ShowWindow(g_edEmail,SW_HIDE);ShowWindow(g_edPass,SW_HIDE);
-        SetWindowTextW(g_edPass,L"");InvalidateRect(g_hwnd,0,TRUE);
+        SetWindowTextW(g_edPass,L"");applyWindowMode(1);InvalidateRect(g_hwnd,0,TRUE);
     }else{
         MessageBoxW(g_hwnd,L"Identifiants incorrects.",L"Connexion",MB_OK|MB_ICONERROR);
     }
@@ -387,6 +407,7 @@ void tryLogin(){              // trigger: show loading, then validate
 }
 void doLogout(){
     g_screen=0;g_nav=0;g_loading=0;SetWindowTextW(g_edPass,L"");
+    applyWindowMode(0);
     RECT cr;GetClientRect(g_hwnd,&cr);placeLoginEdits(cr.right,cr.bottom);
     startFadeIn();
     InvalidateRect(g_hwnd,0,TRUE);
@@ -415,16 +436,23 @@ LRESULT CALLBACK WndProc(HWND h,UINT m,WPARAM w,LPARAM l){
     case WM_SIZE:
         if(g_screen==0 && g_fade>=100)placeLoginEdits(LOWORD(l),HIWORD(l));
         InvalidateRect(h,0,TRUE);return 0;
+    case WM_NCHITTEST:{
+        // frameless login: drag by the top strip of the card (above the fields, not on buttons)
+        if(g_screen==0){POINT pt={GET_X_LPARAM(l),GET_Y_LPARAM(l)};ScreenToClient(h,&pt);
+            if(pt.y<70 && !PtInRect(&rClose,pt) && !PtInRect(&rMin,pt)) return HTCAPTION;}
+        return HTCLIENT;}
     case WM_MOUSEMOVE:{
         if(g_screen==0){POINT pt={GET_X_LPARAM(l),GET_Y_LPARAM(l)};
             int hv=PtInRect(&rLoginBtn,pt)?1:0;
-            BOOL hand=hv||PtInRect(&rLang,pt)||PtInRect(&rForgot,pt);
+            BOOL hand=hv||PtInRect(&rLang,pt)||PtInRect(&rForgot,pt)||PtInRect(&rClose,pt)||PtInRect(&rMin,pt);
             SetCursor(LoadCursor(0,hand?IDC_HAND:IDC_ARROW));
             if(hv!=g_hoverLogin){g_hoverLogin=hv;InvalidateRect(h,0,FALSE);}}
         return 0;}
     case WM_LBUTTONDOWN:{
         int x=GET_X_LPARAM(l),y=GET_Y_LPARAM(l);POINT pt={x,y};
         if(g_screen==0){
+            if(PtInRect(&rClose,pt)){DestroyWindow(h);return 0;}
+            if(PtInRect(&rMin,pt)){ShowWindow(h,SW_MINIMIZE);return 0;}
             if(g_fade<100)return 0;
             if(PtInRect(&rLoginBtn,pt)){tryLogin();}
             else if(PtInRect(&rLang,pt)){g_lang=(g_lang+1)%4;InvalidateRect(h,0,FALSE);}
@@ -473,8 +501,8 @@ int WINAPI WinMain(HINSTANCE hi,HINSTANCE,LPSTR,int){
     wc.hIcon=LoadIconW(hi,MAKEINTRESOURCEW(1));
     RegisterClassW(&wc);
 
-    g_hwnd=CreateWindowW(L"TMSPanel",L"TMS Service's",WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT,CW_USEDEFAULT,1180,760,0,0,hi,0);
+    g_hwnd=CreateWindowW(L"TMSPanel",L"TMS Service's",WS_POPUP,
+        CW_USEDEFAULT,CW_USEDEFAULT,LG_W,LG_H,0,0,hi,0);
 
     g_edEmail=CreateWindowW(L"EDIT",L"",WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL,0,0,10,10,g_hwnd,(HMENU)ID_EMAIL,hi,0);
     g_edPass =CreateWindowW(L"EDIT",L"",WS_CHILD|WS_VISIBLE|ES_PASSWORD|ES_AUTOHSCROLL,0,0,10,10,g_hwnd,(HMENU)ID_PASS,hi,0);
@@ -485,8 +513,9 @@ int WINAPI WinMain(HINSTANCE hi,HINSTANCE,LPSTR,int){
     g_oldEdit=(WNDPROC)SetWindowLongPtrW(g_edEmail,GWLP_WNDPROC,(LONG_PTR)EditProc);
     SetWindowLongPtrW(g_edPass,GWLP_WNDPROC,(LONG_PTR)EditProc);
 
+    applyWindowMode(0);   // frameless rounded popup for the login
     RECT cr;GetClientRect(g_hwnd,&cr);placeLoginEdits(cr.right,cr.bottom);
-    ShowWindow(g_hwnd,SW_SHOW);UpdateWindow(g_hwnd);
+    UpdateWindow(g_hwnd);
     startFadeIn();   // animate the login card on launch
 
     MSG msg;while(GetMessage(&msg,0,0,0)){TranslateMessage(&msg);DispatchMessage(&msg);}
