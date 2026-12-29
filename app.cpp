@@ -93,57 +93,106 @@ void drawLogo(HDC dc,int x,int y,int d){
     fillRound(dc,x,y,d,d,d,C_RED2); // fallback badge
 }
 
+// ---------- login geometry (shared by paint + edits) ----------
+#define LG_W 500
+#define LG_H 420
+static void loginGeo(int cw,int ch,int&cx,int&W,int&y0,int&H){
+    W=imin(LG_W,cw-48); cx=(cw-W)/2; H=LG_H; y0=(ch-H)/2; if(y0<24)y0=24;
+}
+static void roundPath(GraphicsPath&p,int x,int y,int w,int h,int r){
+    p.AddArc(x,y,r,r,180,90);p.AddArc(x+w-r,y,r,r,270,90);
+    p.AddArc(x+w-r,y+h-r,r,r,0,90);p.AddArc(x,y+h-r,r,r,90,90);p.CloseFigure();
+}
+// field container tops
+static int fieldTop(int y0,int i){return y0+136+i*58;}
+
 // ---------- login edit styling ----------
 void placeLoginEdits(int cw,int ch){
-    int W=imin(520,cw-48); int cx=(cw-W)/2;
-    int cardTop=(ch-460)/2; if(cardTop<24)cardTop=24;
-    int ix=cx+56, iw=W-112;
-    int fy=cardTop+140;
-    MoveWindow(g_edEmail,ix,fy,iw,44,TRUE);
-    MoveWindow(g_edPass ,ix,fy+57,iw,44,TRUE);
+    int cx,W,y0,H; loginGeo(cw,ch,cx,W,y0,H);
+    int fx=cx+40, fw=W-80, fh=46;
+    int ex=fx+16, ew=fw-16-46, eh=22;
+    MoveWindow(g_edEmail,ex,fieldTop(y0,0)+(fh-eh)/2,ew,eh,TRUE);
+    MoveWindow(g_edPass ,ex,fieldTop(y0,1)+(fh-eh)/2,ew,eh,TRUE);
+}
+
+// ---------- small vector icons (muted) ----------
+static void iconUser(HDC dc,int x,int y){
+    Graphics g(dc);g.SetSmoothingMode(SmoothingModeAntiAlias);
+    Pen p(Color(255,150,140,145),1.8f);
+    g.DrawEllipse(&p,x+5,y+1,8,8);
+    GraphicsPath gp;gp.AddArc(x+1,y+11,16,14,180,180);g.DrawPath(&p,&gp);
+}
+static void iconLock(HDC dc,int x,int y){
+    Graphics g(dc);g.SetSmoothingMode(SmoothingModeAntiAlias);
+    Pen p(Color(255,150,140,145),1.8f);
+    g.DrawArc(&p,x+4,y,10,12,180,180);
+    SolidBrush b(Color(255,150,140,145));g.FillRectangle(&b,x+2,y+7,14,11);
 }
 
 // ---------- paint login ----------
 void paintLogin(HDC dc,RECT cr){
     int cw=cr.right,ch=cr.bottom;
-    // diagonal red -> black gradient (top-left -> bottom-right)
+    // dark background (subtle red tint top-left)
     {Graphics gg(dc);
-     LinearGradientBrush lg(Point(0,0),Point(cw,ch),Color(255,168,22,32),Color(255,8,8,10));
+     LinearGradientBrush lg(Point(0,0),Point(cw/2,ch),Color(255,34,26,28),Color(255,22,22,25));
      gg.FillRectangle(&lg,0,0,cw,ch);}
-    int W=imin(520,cw-48); int cx=(cw-W)/2;
-    int H=460; int y0=(ch-H)/2; if(y0<24)y0=24;
-    // card gradient (diagonal to match)
+    int cx,W,y0,H; loginGeo(cw,ch,cx,W,y0,H);
+    // card: maroon gradient + top red glow + subtle grid + border
     {Graphics gg(dc);gg.SetSmoothingMode(SmoothingModeAntiAlias);
-     GraphicsPath pth;int r=18;
-     pth.AddArc(cx,y0,r,r,180,90);pth.AddArc(cx+W-r,y0,r,r,270,90);
-     pth.AddArc(cx+W-r,y0+H-r,r,r,0,90);pth.AddArc(cx,y0+H-r,r,r,90,90);pth.CloseFigure();
-     LinearGradientBrush cg(Point(cx,y0),Point(cx+W,y0+H),Color(255,58,18,24),Color(255,16,10,12));
-     gg.FillPath(&cg,&pth);
-     Pen pn(Color(160,120,45,52),1);gg.DrawPath(&pn,&pth);}
-    // logo
-    drawLogo(dc,cx+W/2-29,y0+30,58);
-    txt(dc,L"Please enter your credentials to continue.",cx,y0+102,W,24,C_TXT,fBold,DT_CENTER);
+     GraphicsPath card; roundPath(card,cx,y0,W,H,14);
+     LinearGradientBrush cg(Point(cx,y0),Point(cx,y0+H),Color(255,52,20,26),Color(255,20,12,14));
+     gg.FillPath(&cg,&card);
+     gg.SetClip(&card);
+     // top-center red glow
+     GraphicsPath glow; glow.AddEllipse(cx+W/2-230,y0-190,460,360);
+     PathGradientBrush pgb(&glow); pgb.SetCenterPoint(PointF((REAL)(cx+W/2),(REAL)(y0+8)));
+     pgb.SetCenterColor(Color(150,170,32,44)); Color surr(0,0,0,0);int ns=1;pgb.SetSurroundColors(&surr,&ns);
+     gg.FillPath(&pgb,&glow);
+     // grid
+     Pen grid(Color(12,255,255,255),1);
+     for(int gx=cx+1;gx<cx+W;gx+=34) gg.DrawLine(&grid,gx,y0,gx,y0+H);
+     for(int gy=y0+1;gy<y0+H;gy+=34) gg.DrawLine(&grid,cx,gy,cx+W,gy);
+     gg.ResetClip();
+     Pen bd(Color(150,120,45,52),1); gg.DrawPath(&bd,&card);
+    }
+    // logo + subtitle
+    drawLogo(dc,cx+W/2-26,y0+28,52);
+    txt(dc,L"Please enter your credentials to continue.",cx,y0+96,W,24,C_TXT,fBold,DT_CENTER);
+    // fields
+    int fx=cx+40, fw=W-80, fh=46;
+    for(int i=0;i<2;i++){
+        int ft=fieldTop(y0,i);
+        Graphics gg(dc);gg.SetSmoothingMode(SmoothingModeAntiAlias);
+        GraphicsPath fp; roundPath(fp,fx,ft,fw,fh,10);
+        SolidBrush fb(Color(255,26,15,18)); gg.FillPath(&fb,&fp);
+        Pen fpn(Color(255,70,42,48),1); gg.DrawPath(&fpn,&fp);
+    }
+    iconUser(dc,fx+fw-34,fieldTop(y0,0)+(fh-20)/2);
+    iconLock(dc,fx+fw-34,fieldTop(y0,1)+(fh-20)/2);
     // login button
-    int bx=cx+56,bw=W-112,by=y0+262;
-    rLoginBtn={bx,by,bx+bw,by+46};
-    fillRound(dc,bx,by,bw,46,9,g_hoverLogin?RGB(150,22,34):RGB(80,14,20));
-    strokeRound(dc,bx,by,bw,46,9,RGB(224,30,43));
-    txt(dc,L"\u2192  Login",bx,by,bw,46,RGB(255,255,255),fH,DT_CENTER|DT_VCENTER);
-    // forgot
-    txt(dc,L"Forgot password?  discord.gg/tmservice",cx,y0+322,W,20,C_RED,fSmall,DT_CENTER);
-    txt(dc,L"Thank you for trusting our system.",cx,y0+372,W,18,RGB(106,95,99),fSmall,DT_CENTER);
-    // language pill (bottom-right of card)
-    int lw=132,lh=36,lx=cx+W-lw-20,ly=y0+H-lh-16;
+    int by=fieldTop(y0,1)+fh+22, bh=46;
+    rLoginBtn={fx,by,fx+fw,by+bh};
+    {Graphics gg(dc);gg.SetSmoothingMode(SmoothingModeAntiAlias);
+     GraphicsPath bp; roundPath(bp,fx,by,fw,bh,9);
+     LinearGradientBrush bg(Point(fx,by),Point(fx,by+bh),
+        g_hoverLogin?Color(255,150,22,34):Color(255,96,16,22),
+        g_hoverLogin?Color(255,96,14,20):Color(255,60,10,14));
+     gg.FillPath(&bg,&bp);
+     Pen bpn(Color(255,224,30,43),1); gg.DrawPath(&bpn,&bp);}
+    txt(dc,L"\u2192  Login",fx,by,fw,bh,RGB(255,255,255),fH,DT_CENTER|DT_VCENTER);
+    // forgot + trust
+    txt(dc,L"Forgot password?  discord.gg/tmservice",cx,by+bh+16,W,20,C_RED,fSmall,DT_CENTER);
+    txt(dc,L"Thank you for trusting our system.",cx,y0+H-58,W,18,RGB(118,100,104),fSmall,DT_CENTER);
+    // language pill (bottom-right)
+    int lw=120,lh=34,lx=cx+W-lw-20,ly=y0+H-lh-16;
     rLang={lx,ly,lx+lw,ly+lh};
     {Graphics gg(dc);gg.SetSmoothingMode(SmoothingModeAntiAlias);
-     GraphicsPath p2;int r=10;
-     p2.AddArc(lx,ly,r,r,180,90);p2.AddArc(lx+lw-r,ly,r,r,270,90);
-     p2.AddArc(lx+lw-r,ly+lh-r,r,r,0,90);p2.AddArc(lx,ly+lh-r,r,r,90,90);p2.CloseFigure();
-     LinearGradientBrush pg(Point(lx,ly),Point(lx,ly+lh),Color(255,46,46,50),Color(255,22,22,26));
+     GraphicsPath p2; roundPath(p2,lx,ly,lw,lh,9);
+     LinearGradientBrush pg(Point(lx,ly),Point(lx,ly+lh),Color(255,44,30,32),Color(255,26,18,20));
      gg.FillPath(&pg,&p2);
-     Pen pn(Color(255,70,70,78),1);gg.DrawPath(&pn,&p2);}
-    txt(dc,LANGS[g_lang],lx,ly,lw-18,lh,RGB(228,228,232),fBold,DT_CENTER|DT_VCENTER);
-    txt(dc,L"\u25BE",lx,ly,lw-14,lh,C_MUT,fSmall,DT_RIGHT|DT_VCENTER);
+     Pen pn(Color(255,80,56,60),1);gg.DrawPath(&pn,&p2);}
+    txt(dc,LANGS[g_lang],lx+2,ly,lw-20,lh,RGB(228,228,232),fBold,DT_CENTER|DT_VCENTER);
+    txt(dc,L"\u25BE",lx,ly,lw-12,lh,C_MUT,fSmall,DT_RIGHT|DT_VCENTER);
 }
 
 // ---------- paint dashboard ----------
@@ -308,7 +357,7 @@ void doLogout(){
 LRESULT CALLBACK WndProc(HWND h,UINT m,WPARAM w,LPARAM l){
     switch(m){
     case WM_CTLCOLOREDIT:{
-        HDC dc=(HDC)w;SetTextColor(dc,C_TXT);SetBkColor(dc,RGB(18,10,12));
+        HDC dc=(HDC)w;SetTextColor(dc,C_TXT);SetBkColor(dc,RGB(26,15,18));
         return (LRESULT)g_brEdit;}
     case WM_COMMAND:
         if(HIWORD(w)==EN_SETFOCUS)InvalidateRect(h,0,FALSE);
@@ -361,7 +410,7 @@ int WINAPI WinMain(HINSTANCE hi,HINSTANCE,LPSTR,int){
     fTitle=mkFont(22,FW_BOLD);fH=mkFont(15,FW_BOLD);fBody=mkFont(14,FW_NORMAL);
     fBold=mkFont(13,FW_SEMIBOLD);fSmall=mkFont(12,FW_SEMIBOLD);fKpi=mkFont(26,FW_BOLD);
     fBrand=mkFont(16,FW_BOLD);fNav=mkFont(14,FW_SEMIBOLD);
-    g_brEdit=CreateSolidBrush(RGB(18,10,12));
+    g_brEdit=CreateSolidBrush(RGB(26,15,18));
 
     WNDCLASSW wc={};wc.lpfnWndProc=WndProc;wc.hInstance=hi;wc.lpszClassName=L"TMSPanel";
     wc.hCursor=LoadCursor(0,IDC_ARROW);wc.hbrBackground=0;
