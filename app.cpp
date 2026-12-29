@@ -10,6 +10,7 @@
 #define _WIN32_IE 0x0600
 #include <windows.h>
 #include <windowsx.h>
+#include <shellapi.h>
 #include <commctrl.h>
 #include <gdiplus.h>
 #include <string>
@@ -46,6 +47,14 @@ ULONG_PTR g_gdiToken;
 int  g_screen = 0;        // 0=login 1=dashboard
 int  g_nav = 0;           // active nav index
 int  g_hoverLogin = 0;    // hover login btn
+int  g_fade = 100;        // login fade-in 0..100
+int  g_loading = 0;       // login button loading state
+int  g_spin = 0;          // spinner frame
+int  g_focus = 0;         // 0 none, 1 email, 2 password (red border)
+#define ID_EMAIL 101
+#define ID_PASS  102
+#define T_FADE 1
+#define T_LOAD 2
 HBRUSH g_brEdit;          // edit bg brush
 HFONT fTitle,fH,fBody,fBold,fSmall,fKpi,fBrand,fNav;
 
@@ -53,7 +62,7 @@ HFONT fTitle,fH,fBody,fBold,fSmall,fKpi,fBrand,fNav;
 RECT rLoginBtn, rLogout, rNav[6];
 int  g_navCount = 6;
 const wchar_t* NAVES[6] = {L"Tableau de bord",L"Clients",L"Services",L"Commandes",L"Factures",L"Paramètres"};
-RECT rLang; int g_lang=0;
+RECT rLang, rForgot; int g_lang=0;
 const wchar_t* LANGS[4]={L"Français",L"English",L"Español",L"Deutsch"};
 
 // ---------- helpers ----------
@@ -137,6 +146,11 @@ void paintLogin(HDC dc,RECT cr){
      LinearGradientBrush lg(Point(0,0),Point(cw/2,ch),Color(255,34,26,28),Color(255,22,22,25));
      gg.FillRectangle(&lg,0,0,cw,ch);}
     int cx,W,y0,H; loginGeo(cw,ch,cx,W,y0,H);
+    int dy=(100-g_fade)*18/100; y0+=dy;   // rise during fade-in
+    // soft drop shadow under the card
+    {Graphics gg(dc);gg.SetSmoothingMode(SmoothingModeAntiAlias);
+     for(int s=10;s>=2;s-=2){GraphicsPath sh;roundPath(sh,cx-s,y0-s+8,W+2*s,H+2*s,22);
+        SolidBrush sb(Color((BYTE)(10),0,0,0));gg.FillPath(&sb,&sh);} }
     // card: maroon gradient + top red glow + subtle grid + border
     {Graphics gg(dc);gg.SetSmoothingMode(SmoothingModeAntiAlias);
      GraphicsPath card; roundPath(card,cx,y0,W,H,14);
@@ -165,7 +179,10 @@ void paintLogin(HDC dc,RECT cr){
         Graphics gg(dc);gg.SetSmoothingMode(SmoothingModeAntiAlias);
         GraphicsPath fp; roundPath(fp,fx,ft,fw,fh,10);
         SolidBrush fb(Color(255,26,15,18)); gg.FillPath(&fb,&fp);
-        Pen fpn(Color(255,70,42,48),1); gg.DrawPath(&fpn,&fp);
+        if(g_focus==i+1){ Pen fpn(Color(255,224,30,43),1.6f); gg.DrawPath(&fpn,&fp);
+            GraphicsPath gfp; roundPath(gfp,fx-2,ft-2,fw+4,fh+4,12);
+            Pen glowp(Color(60,224,30,43),2); gg.DrawPath(&glowp,&gfp); }
+        else { Pen fpn(Color(255,70,42,48),1); gg.DrawPath(&fpn,&fp); }
     }
     iconUser(dc,fx+fw-34,fieldTop(y0,0)+(fh-20)/2);
     iconLock(dc,fx+fw-34,fieldTop(y0,1)+(fh-20)/2);
@@ -179,9 +196,17 @@ void paintLogin(HDC dc,RECT cr){
         g_hoverLogin?Color(255,96,14,20):Color(255,60,10,14));
      gg.FillPath(&bg,&bp);
      Pen bpn(Color(255,224,30,43),1); gg.DrawPath(&bpn,&bp);}
-    txt(dc,L"\u2192  Login",fx,by,fw,bh,RGB(255,255,255),fH,DT_CENTER|DT_VCENTER);
+    if(g_loading){
+        Graphics gg(dc);gg.SetSmoothingMode(SmoothingModeAntiAlias);
+        Pen sp(Color(255,255,255,255),3);sp.SetStartCap(LineCapRound);sp.SetEndCap(LineCapRound);
+        gg.DrawArc(&sp,fx+fw/2-58,by+bh/2-9,18,18,(REAL)(g_spin*55),270);
+        txt(dc,L"Connexion...",fx+16,by,fw,bh,RGB(255,255,255),fH,DT_CENTER|DT_VCENTER);
+    } else {
+        txt(dc,L"\u2192  Login",fx,by,fw,bh,RGB(255,255,255),fH,DT_CENTER|DT_VCENTER);
+    }
     // forgot + trust
     txt(dc,L"Forgot password?  discord.gg/tmservice",cx,by+bh+16,W,20,C_RED,fSmall,DT_CENTER);
+    rForgot={cx+W/2-160,by+bh+14,cx+W/2+160,by+bh+36};
     txt(dc,L"Thank you for trusting our system.",cx,y0+H-58,W,18,RGB(118,100,104),fSmall,DT_CENTER);
     // language pill (bottom-right)
     int lw=120,lh=34,lx=cx+W-lw-20,ly=y0+H-lh-16;
@@ -193,6 +218,10 @@ void paintLogin(HDC dc,RECT cr){
      Pen pn(Color(255,80,56,60),1);gg.DrawPath(&pn,&p2);}
     txt(dc,LANGS[g_lang],lx+2,ly,lw-20,lh,RGB(228,228,232),fBold,DT_CENTER|DT_VCENTER);
     txt(dc,L"\u25BE",lx,ly,lw-12,lh,C_MUT,fSmall,DT_RIGHT|DT_VCENTER);
+    // fade-in overlay
+    if(g_fade<100){Graphics gg(dc);
+        SolidBrush ov(Color((BYTE)((100-g_fade)*255/100),8,8,9));
+        gg.FillRectangle(&ov,0,0,cw,ch);}
 }
 
 // ---------- paint dashboard ----------
@@ -336,21 +365,32 @@ void paintDash(HDC dc,RECT cr){
     tableRow(dc,hx,row+126,hw,L"#TMS-1039",L"EP",L"Emma Petit",L"Dépannage",L"26 déc. 2026",L"Annulée",RGB(255,107,119),L"0 €");
 }
 
-// ---------- validate ----------
-void tryLogin(){
+// ---------- login flow ----------
+void startFadeIn(){            // animate card appearance
+    g_fade=0;
+    ShowWindow(g_edEmail,SW_HIDE);ShowWindow(g_edPass,SW_HIDE);
+    SetTimer(g_hwnd,T_FADE,15,0);
+}
+void validateLogin(){         // real credential check (unchanged auth logic)
     wchar_t e[128],p[128];
     GetWindowTextW(g_edEmail,e,128);GetWindowTextW(g_edPass,p,128);
     if(wcscmp(e,L"admin")==0 && wcscmp(p,L"azerty123")==0){
-        g_screen=1;ShowWindow(g_edEmail,SW_HIDE);ShowWindow(g_edPass,SW_HIDE);
+        g_screen=1;g_focus=0;ShowWindow(g_edEmail,SW_HIDE);ShowWindow(g_edPass,SW_HIDE);
         SetWindowTextW(g_edPass,L"");InvalidateRect(g_hwnd,0,TRUE);
     }else{
         MessageBoxW(g_hwnd,L"Identifiants incorrects.",L"Connexion",MB_OK|MB_ICONERROR);
     }
 }
+void tryLogin(){              // trigger: show loading, then validate
+    if(g_loading)return;
+    g_loading=1;g_spin=0;
+    SetTimer(g_hwnd,T_LOAD,110,0);
+    InvalidateRect(g_hwnd,0,FALSE);
+}
 void doLogout(){
-    g_screen=0;g_nav=0;SetWindowTextW(g_edPass,L"");
-    ShowWindow(g_edEmail,SW_SHOW);ShowWindow(g_edPass,SW_SHOW);
+    g_screen=0;g_nav=0;g_loading=0;SetWindowTextW(g_edPass,L"");
     RECT cr;GetClientRect(g_hwnd,&cr);placeLoginEdits(cr.right,cr.bottom);
+    startFadeIn();
     InvalidateRect(g_hwnd,0,TRUE);
 }
 
@@ -360,20 +400,38 @@ LRESULT CALLBACK WndProc(HWND h,UINT m,WPARAM w,LPARAM l){
         HDC dc=(HDC)w;SetTextColor(dc,C_TXT);SetBkColor(dc,RGB(26,15,18));
         return (LRESULT)g_brEdit;}
     case WM_COMMAND:
-        if(HIWORD(w)==EN_SETFOCUS)InvalidateRect(h,0,FALSE);
+        if(HIWORD(w)==EN_SETFOCUS){g_focus=(LOWORD(w)==ID_EMAIL)?1:2;InvalidateRect(h,0,FALSE);}
+        else if(HIWORD(w)==EN_KILLFOCUS){g_focus=0;InvalidateRect(h,0,FALSE);}
+        return 0;
+    case WM_TIMER:
+        if(w==T_FADE){ g_fade+=8;
+            if(g_fade>=100){g_fade=100;KillTimer(h,T_FADE);
+                if(g_screen==0){ShowWindow(g_edEmail,SW_SHOW);ShowWindow(g_edPass,SW_SHOW);
+                    RECT cr;GetClientRect(h,&cr);placeLoginEdits(cr.right,cr.bottom);SetFocus(g_edEmail);}}
+            InvalidateRect(h,0,FALSE);
+        }else if(w==T_LOAD){ g_spin++;
+            if(g_spin>=6){KillTimer(h,T_LOAD);g_loading=0;validateLogin();}
+            else InvalidateRect(h,0,FALSE);
+        }
         return 0;
     case WM_SIZE:
-        if(g_screen==0)placeLoginEdits(LOWORD(l),HIWORD(l));
+        if(g_screen==0 && g_fade>=100)placeLoginEdits(LOWORD(l),HIWORD(l));
         InvalidateRect(h,0,TRUE);return 0;
     case WM_MOUSEMOVE:{
-        if(g_screen==0){int x=GET_X_LPARAM(l),y=GET_Y_LPARAM(l);
-            int hv=PtInRect(&rLoginBtn,{x,y})?1:0;
-            if(hv!=g_hoverLogin){g_hoverLogin=hv;InvalidateRect(h,&rLoginBtn,FALSE);
-                SetCursor(LoadCursor(0,hv?IDC_HAND:IDC_ARROW));}}
+        if(g_screen==0){POINT pt={GET_X_LPARAM(l),GET_Y_LPARAM(l)};
+            int hv=PtInRect(&rLoginBtn,pt)?1:0;
+            BOOL hand=hv||PtInRect(&rLang,pt)||PtInRect(&rForgot,pt);
+            SetCursor(LoadCursor(0,hand?IDC_HAND:IDC_ARROW));
+            if(hv!=g_hoverLogin){g_hoverLogin=hv;InvalidateRect(h,0,FALSE);}}
         return 0;}
     case WM_LBUTTONDOWN:{
         int x=GET_X_LPARAM(l),y=GET_Y_LPARAM(l);POINT pt={x,y};
-        if(g_screen==0){ if(PtInRect(&rLoginBtn,pt))tryLogin(); }
+        if(g_screen==0){
+            if(g_fade<100)return 0;
+            if(PtInRect(&rLoginBtn,pt)){tryLogin();}
+            else if(PtInRect(&rLang,pt)){g_lang=(g_lang+1)%4;InvalidateRect(h,0,FALSE);}
+            else if(PtInRect(&rForgot,pt)){ShellExecuteW(h,L"open",L"https://discord.gg/tmservice",0,0,SW_SHOWNORMAL);}
+        }
         else{
             if(PtInRect(&rLogout,pt)){doLogout();return 0;}
             for(int i=0;i<g_navCount;i++)if(PtInRect(&rNav[i],pt)){g_nav=i;InvalidateRect(h,0,TRUE);break;}
@@ -420,8 +478,8 @@ int WINAPI WinMain(HINSTANCE hi,HINSTANCE,LPSTR,int){
     g_hwnd=CreateWindowW(L"TMSPanel",L"TMS Service's",WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT,CW_USEDEFAULT,1180,760,0,0,hi,0);
 
-    g_edEmail=CreateWindowW(L"EDIT",L"",WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL,0,0,10,10,g_hwnd,0,hi,0);
-    g_edPass =CreateWindowW(L"EDIT",L"",WS_CHILD|WS_VISIBLE|ES_PASSWORD|ES_AUTOHSCROLL,0,0,10,10,g_hwnd,0,hi,0);
+    g_edEmail=CreateWindowW(L"EDIT",L"",WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL,0,0,10,10,g_hwnd,(HMENU)ID_EMAIL,hi,0);
+    g_edPass =CreateWindowW(L"EDIT",L"",WS_CHILD|WS_VISIBLE|ES_PASSWORD|ES_AUTOHSCROLL,0,0,10,10,g_hwnd,(HMENU)ID_PASS,hi,0);
     SendMessageW(g_edEmail,WM_SETFONT,(WPARAM)fBody,TRUE);
     SendMessageW(g_edPass ,WM_SETFONT,(WPARAM)fBody,TRUE);
     SendMessageW(g_edEmail,EM_SETCUEBANNER,TRUE,(LPARAM)L" Email");
@@ -431,6 +489,7 @@ int WINAPI WinMain(HINSTANCE hi,HINSTANCE,LPSTR,int){
 
     RECT cr;GetClientRect(g_hwnd,&cr);placeLoginEdits(cr.right,cr.bottom);
     ShowWindow(g_hwnd,SW_SHOW);UpdateWindow(g_hwnd);
+    startFadeIn();   // animate the login card on launch
 
     MSG msg;while(GetMessage(&msg,0,0,0)){TranslateMessage(&msg);DispatchMessage(&msg);}
     GdiplusShutdown(g_gdiToken);
