@@ -13,14 +13,18 @@
 #include <shellapi.h>
 #include <commctrl.h>
 #include <gdiplus.h>
+#include <iphlpapi.h>
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <cmath>
+#include <cwctype>
 using namespace Gdiplus;
 static inline int imin(int a,int b){return a<b?a:b;}
 
 #pragma comment(lib,"gdiplus.lib")
 #pragma comment(lib,"msimg32.lib")
+#pragma comment(lib,"iphlpapi.lib")
 
 // ---------- palette ----------
 #define C_BG      RGB(12,12,14)
@@ -62,10 +66,24 @@ HFONT fTitle,fH,fBody,fBold,fSmall,fKpi,fBrand,fNav;
 Gdiplus::Font *gfBody=0,*gfBold=0,*gfSmall=0,*gfBtn=0; // GDI+ fonts for layered text
 
 // clickable rects
-RECT rLoginBtn, rLogout, rNav[6];
-int  g_navCount = 6;
-const wchar_t* NAVES[6] = {L"Tableau de bord",L"Clients",L"Services",L"Commandes",L"Factures",L"Paramètres"};
+#define NAVN 11
+RECT rLoginBtn, rLogout, rNav[NAVN];
+int  g_navCount = NAVN;
+const wchar_t* NAVES[NAVN] = {
+    L"Tableau de bord",L"Clients",L"Services",L"Commandes",L"Factures",   // MENU PRINCIPAL (0-4)
+    L"Serial Checker",L"ASUS",L"ASRock",L"Gigabyte",L"MSI",L"MAC Address" // HARDWARE TOOLS (5-10)
+};
 RECT rLang, rForgot, rClose, rMin, rEmail, rPass; int g_lang=0;
+// dashboard frameless window controls
+RECT rWMin, rWMax, rWClose; int g_max=0; // g_max: maximized state
+int g_navHover=-1;          // sidebar hover index
+// ---- real hardware/system info (read-only, filled once) ----
+struct HWInfo{
+    std::wstring osName, build, host, user, cpu, ram, machineGuid, volC;
+    std::wstring sysMfr, sysProd, boardMfr, boardProd, boardVer, biosVendor, biosVer, biosDate;
+    std::vector<std::wstring> macDesc, macAddr;
+    bool ready=false;
+} g_hw;
 const wchar_t* LANGS[4]={L"Français",L"English",L"Español",L"Deutsch"};
 
 // ---------- helpers ----------
@@ -266,6 +284,61 @@ void renderLogin(HWND h){
     ReleaseDC(0,screen);
 }
 
+// ---------- real hardware/system info (read-only) ----------
+static std::wstring regStr(HKEY root,const wchar_t*sub,const wchar_t*val){
+    HKEY k; std::wstring r=L"\u2014"; // em dash = unavailable
+    if(RegOpenKeyExW(root,sub,0,KEY_READ|KEY_WOW64_64KEY,&k)==ERROR_SUCCESS){
+        wchar_t buf[1024]; DWORD sz=sizeof(buf), t=0;
+        if(RegQueryValueExW(k,val,0,&t,(LPBYTE)buf,&sz)==ERROR_SUCCESS && (t==REG_SZ||t==REG_EXPAND_SZ)){
+            int n=(int)(sz/2); if(n>1023)n=1023; buf[n]=0; if(buf[0]) r=buf; }
+        RegCloseKey(k);
+    }
+    return r;
+}
+static std::wstring trimws(std::wstring s){
+    size_t a=s.find_first_not_of(L" \t"); size_t b=s.find_last_not_of(L" \t");
+    if(a==std::wstring::npos) return L"\u2014"; return s.substr(a,b-a+1);
+}
+void loadHWInfo(){
+    if(g_hw.ready) return;
+    const wchar_t* BIOS=L"HARDWARE\\DESCRIPTION\\System\\BIOS";
+    g_hw.osName   = regStr(HKEY_LOCAL_MACHINE,L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",L"ProductName");
+    g_hw.build    = regStr(HKEY_LOCAL_MACHINE,L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",L"CurrentBuild");
+    g_hw.cpu      = trimws(regStr(HKEY_LOCAL_MACHINE,L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",L"ProcessorNameString"));
+    g_hw.machineGuid = regStr(HKEY_LOCAL_MACHINE,L"SOFTWARE\\Microsoft\\Cryptography",L"MachineGuid");
+    g_hw.sysMfr   = trimws(regStr(HKEY_LOCAL_MACHINE,BIOS,L"SystemManufacturer"));
+    g_hw.sysProd  = trimws(regStr(HKEY_LOCAL_MACHINE,BIOS,L"SystemProductName"));
+    g_hw.boardMfr = trimws(regStr(HKEY_LOCAL_MACHINE,BIOS,L"BaseBoardManufacturer"));
+    g_hw.boardProd= trimws(regStr(HKEY_LOCAL_MACHINE,BIOS,L"BaseBoardProduct"));
+    g_hw.boardVer = trimws(regStr(HKEY_LOCAL_MACHINE,BIOS,L"BaseBoardVersion"));
+    g_hw.biosVendor=trimws(regStr(HKEY_LOCAL_MACHINE,BIOS,L"BIOSVendor"));
+    g_hw.biosVer  = trimws(regStr(HKEY_LOCAL_MACHINE,BIOS,L"BIOSVersion"));
+    g_hw.biosDate = trimws(regStr(HKEY_LOCAL_MACHINE,BIOS,L"BIOSReleaseDate"));
+    // computer / user name
+    {wchar_t b[256]; DWORD n=256; if(GetComputerNameW(b,&n)) g_hw.host=b; else g_hw.host=L"\u2014";
+     n=256; if(GetUserNameW(b,&n)) g_hw.user=b; else g_hw.user=L"\u2014";}
+    // RAM
+    {MEMORYSTATUSEX ms; ms.dwLength=sizeof(ms);
+     if(GlobalMemoryStatusEx(&ms)){ double gb=ms.ullTotalPhys/1073741824.0; wchar_t b[64]; swprintf(b,64,L"%.1f Go",gb); g_hw.ram=b; } else g_hw.ram=L"\u2014";}
+    // C: volume serial
+    {DWORD ser=0; if(GetVolumeInformationW(L"C:\\",0,0,&ser,0,0,0,0)){ wchar_t b[32]; swprintf(b,32,L"%04X-%04X",HIWORD(ser),LOWORD(ser)); g_hw.volC=b; } else g_hw.volC=L"\u2014";}
+    // network adapters (MAC)
+    {ULONG sz=0; GetAdaptersInfo(0,&sz);
+     if(sz){ std::vector<BYTE> buf(sz); PIP_ADAPTER_INFO ai=(PIP_ADAPTER_INFO)buf.data();
+        if(GetAdaptersInfo(ai,&sz)==ERROR_SUCCESS){
+            for(PIP_ADAPTER_INFO p=ai;p;p=p->Next){
+                if(p->AddressLength!=6) continue;
+                wchar_t m[32]; swprintf(m,32,L"%02X:%02X:%02X:%02X:%02X:%02X",
+                    p->Address[0],p->Address[1],p->Address[2],p->Address[3],p->Address[4],p->Address[5]);
+                wchar_t d[256]; MultiByteToWideChar(CP_ACP,0,p->Description,-1,d,256);
+                g_hw.macAddr.push_back(m); g_hw.macDesc.push_back(d);
+            }
+        }
+     }
+    }
+    g_hw.ready=true;
+}
+
 // ---------- paint dashboard ----------
 void kpi(HDC dc,int x,int y,int w,int h,const wchar_t*lab,const wchar_t*val,const wchar_t*delta,BOOL up){
     fillRound(dc,x,y,w,h,13,C_PANEL);strokeRound(dc,x,y,w,h,13,C_LINE);
@@ -292,51 +365,165 @@ void tableRow(HDC dc,int x,int y,int w,const wchar_t*id,const wchar_t*ini,const 
     txt(dc,st,c4,y+6,cw2,25,stc,fSmall,DT_CENTER|DT_VCENTER);
     txt(dc,amt,x+w-110,y,100,38,C_TXT,fBold,DT_RIGHT|DT_VCENTER);
 }
+// ---- modern vector nav icons (18px), drawn with GDI+ ----
+static void navIcon(Graphics&g,int idx,int x,int y,Color c){
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    Pen p(c,1.7f); p.SetStartCap(LineCapRound);p.SetEndCap(LineCapRound); SolidBrush b(c);
+    switch(idx){
+    case 0: // dashboard: 4 tiles
+        g.DrawRectangle(&p,x,y,7,7);g.DrawRectangle(&p,x+10,y,7,7);
+        g.DrawRectangle(&p,x,y+10,7,7);g.DrawRectangle(&p,x+10,y+10,7,7);break;
+    case 1: // clients: person
+        g.DrawEllipse(&p,x+5,y+1,8,8);{GraphicsPath gp;gp.AddArc(x+1,y+11,16,14,180,180);g.DrawPath(&p,&gp);}break;
+    case 2:{// services: gear
+        g.DrawEllipse(&p,x+5,y+5,8,8);
+        for(int a=0;a<8;a++){double r=a*3.14159/4;g.DrawLine(&p,(REAL)(x+9+cos(r)*8),(REAL)(y+9+sin(r)*8),(REAL)(x+9+cos(r)*10),(REAL)(y+9+sin(r)*10));}break;}
+    case 3: // commandes: box
+        {GraphicsPath gp;gp.AddLine(x+9,y+1,x+17,y+5);gp.AddLine(x+17,y+5,x+17,y+13);gp.AddLine(x+17,y+13,x+9,y+17);
+         gp.AddLine(x+9,y+17,x+1,y+13);gp.AddLine(x+1,y+13,x+1,y+5);gp.CloseFigure();g.DrawPath(&p,&gp);
+         g.DrawLine(&p,x+1,y+5,x+9,y+9);g.DrawLine(&p,x+17,y+5,x+9,y+9);g.DrawLine(&p,x+9,y+9,x+9,y+17);}break;
+    case 4: // factures: document
+        g.DrawRectangle(&p,x+3,y+1,12,16);g.DrawLine(&p,x+6,y+6,x+12,y+6);g.DrawLine(&p,x+6,y+9,x+12,y+9);g.DrawLine(&p,x+6,y+12,x+10,y+12);break;
+    case 5:{// serial checker: fingerprint
+        for(int i=0;i<4;i++){int r=3+i*3;GraphicsPath gp;gp.AddArc(x+9-r,y+9-r,r*2,r*2,200,140);g.DrawPath(&p,&gp);}break;}
+    case 6: case 9: // ASUS / MSI: chip
+        g.DrawRectangle(&p,x+4,y+4,10,10);
+        for(int i=0;i<3;i++){g.DrawLine(&p,x+6+i*3,y+1,x+6+i*3,y+4);g.DrawLine(&p,x+6+i*3,y+14,x+6+i*3,y+17);
+            g.DrawLine(&p,x+1,y+6+i*3,x+4,y+6+i*3);g.DrawLine(&p,x+14,y+6+i*3,x+17,y+6+i*3);}break;
+    case 7: case 8:{// ASRock / Gigabyte: motherboard
+        g.DrawRectangle(&p,x+1,y+1,16,16);SolidBrush b2(c);
+        g.FillRectangle(&b2,x+4,y+4,5,5);g.DrawRectangle(&p,x+11,y+4,3,8);g.DrawLine(&p,x+4,y+12,x+8,y+12);g.DrawLine(&p,x+4,y+14,x+8,y+14);break;}
+    case 10:{// MAC address: network
+        g.DrawEllipse(&p,x+7,y+1,4,4);g.DrawEllipse(&p,x,y+13,4,4);g.DrawEllipse(&p,x+14,y+13,4,4);
+        g.DrawLine(&p,x+9,y+5,x+2,y+13);g.DrawLine(&p,x+9,y+5,x+16,y+13);break;}
+    }
+}
+static int g_rowY; // running Y for info rows
+static void infoRow(HDC dc,int x,int y,int w,const wchar_t*lab,const std::wstring&val,BOOL ok=TRUE){
+    txt(dc,lab,x+18,y,230,34,C_MUT,fBody,DT_LEFT|DT_VCENTER);
+    txt(dc,val.c_str(),x+250,y,w-250-110,34,C_TXT,fBold,DT_LEFT|DT_VCENTER);
+    const wchar_t* s = ok?L"Accessible":L"Indisponible";
+    COLORREF sc = ok?C_GREEN:RGB(255,107,119); COLORREF bgc= ok?RGB(22,42,30):RGB(44,20,22);
+    SIZE sz;{HGDIOBJ of=SelectObject(dc,fSmall);GetTextExtentPoint32W(dc,s,(int)wcslen(s),&sz);SelectObject(dc,of);}
+    int cwid=sz.cx+22, cxp=x+w-cwid-14;
+    fillRound(dc,cxp,y+5,cwid,24,20,bgc);txt(dc,s,cxp,y+5,cwid,24,sc,fSmall,DT_CENTER|DT_VCENTER);
+    HPEN pn=CreatePen(PS_SOLID,1,RGB(30,30,36));HGDIOBJ op=SelectObject(dc,pn);MoveToEx(dc,x+16,y+36,0);LineTo(dc,x+w-14,y+36);SelectObject(dc,op);DeleteObject(pn);
+}
+// renders one hardware-tools page (nav 5..10) into the content area
+void drawHardwarePage(HDC dc,int px,int py,int cwid,int ch,int nav){
+    loadHWInfo();
+    int yy=py+70, ph=ch-yy-30; if(ph<260)ph=260;
+    fillRound(dc,px,yy,cwid,ph,13,C_PANEL);strokeRound(dc,px,yy,cwid,ph,13,C_LINE);
+    int ix=px+22, iw=cwid-44, ry=yy+22;
+    // card header
+    {Graphics gg(dc);SolidBrush hb(Color(255,32,16,19));
+     GraphicsPath gp;roundPath(gp,ix,ry,42,42,10);gg.FillPath(&hb,&gp);
+     navIcon(gg,nav,ix+12,ry+12,Color(255,255,47,62));}
+    txt(dc,NAVES[nav],ix+56,ry+2,iw-60,22,C_TXT,fH,DT_LEFT);
+    const wchar_t* subs[11]={0,0,0,0,0,
+        L"Empreinte matérielle et identifiants accessibles (lecture seule)",
+        L"Carte mère / BIOS — informations détectées",
+        L"Carte mère / BIOS — informations détectées",
+        L"Carte mère / BIOS — informations détectées",
+        L"Carte mère / BIOS — informations détectées",
+        L"Adaptateurs réseau et adresses physiques détectées"};
+    txt(dc,subs[nav],ix+56,ry+24,iw-60,16,C_MUT,fSmall,DT_LEFT);
+    int y=ry+58;
+    if(nav==5){ // Serial Checker — fingerprint / scan
+        infoRow(dc,ix,y,iw,L"Machine GUID",g_hw.machineGuid,g_hw.machineGuid[0]!=L'\u2014');y+=40;
+        infoRow(dc,ix,y,iw,L"Nº de série volume C:",g_hw.volC);y+=40;
+        infoRow(dc,ix,y,iw,L"Fabricant système",g_hw.sysMfr);y+=40;
+        infoRow(dc,ix,y,iw,L"Modèle système",g_hw.sysProd);y+=40;
+        infoRow(dc,ix,y,iw,L"Processeur",g_hw.cpu);y+=40;
+        infoRow(dc,ix,y,iw,L"Mémoire totale",g_hw.ram);y+=40;
+        infoRow(dc,ix,y,iw,L"Système",g_hw.osName+L"  (build "+g_hw.build+L")");y+=40;
+    } else if(nav==10){ // MAC Address — network
+        if(g_hw.macAddr.empty()){ txt(dc,L"Aucun adaptateur réseau détecté.",ix+18,y,iw-40,24,C_MUT,fBody,DT_LEFT); }
+        else for(size_t i=0;i<g_hw.macAddr.size() && y<yy+ph-50;i++){ infoRow(dc,ix,y,iw,g_hw.macDesc[i].c_str(),g_hw.macAddr[i]);y+=40; }
+    } else { // ASUS/ASRock/Gigabyte/MSI — board/BIOS
+        const wchar_t* vendor=NAVES[nav];
+        std::wstring mfr=g_hw.boardMfr; std::wstring lo=mfr; for(auto&c:lo)c=towlower(c);
+        std::wstring vlo=vendor; for(auto&c:vlo)c=towlower(c);
+        bool match = lo.find(vlo)!=std::wstring::npos || (vlo==L"asrock"&&lo.find(L"asrock")!=std::wstring::npos);
+        std::wstring det = match?(std::wstring(L"Oui — carte ")+vendor+L" détectée"):std::wstring(L"Non — carte détectée : "+mfr);
+        infoRow(dc,ix,y,iw,L"Correspondance",det,match);y+=40;
+        infoRow(dc,ix,y,iw,L"Fabricant carte mère",g_hw.boardMfr);y+=40;
+        infoRow(dc,ix,y,iw,L"Modèle carte mère",g_hw.boardProd);y+=40;
+        infoRow(dc,ix,y,iw,L"Version carte mère",g_hw.boardVer);y+=40;
+        infoRow(dc,ix,y,iw,L"BIOS",g_hw.biosVendor+L"  "+g_hw.biosVer);y+=40;
+        infoRow(dc,ix,y,iw,L"Date BIOS",g_hw.biosDate);y+=40;
+    }
+    txt(dc,L"Consultation et diagnostic uniquement — aucun identifiant matériel n'est modifié.",
+        ix,yy+ph-30,iw,18,RGB(96,96,104),fSmall,DT_LEFT);
+}
+
 void paintDash(HDC dc,RECT cr){
     int cw=cr.right,ch=cr.bottom;
     HBRUSH bg=CreateSolidBrush(C_BG);FillRect(dc,&cr,bg);DeleteObject(bg);
     // ---- sidebar ----
     RECT sb={0,0,SIDEW,ch};HBRUSH sbr=CreateSolidBrush(C_SIDE);FillRect(dc,&sb,sbr);DeleteObject(sbr);
     {HPEN p=CreatePen(PS_SOLID,1,C_LINE);HGDIOBJ op=SelectObject(dc,p);MoveToEx(dc,SIDEW,0,0);LineTo(dc,SIDEW,ch);SelectObject(dc,op);DeleteObject(p);}
-    drawLogo(dc,16,16,38);
-    txt(dc,L"TMS",64,22,60,26,C_TXT,fBrand,DT_LEFT);
-    txt(dc,L"Service's",108,22,120,26,C_RED,fBrand,DT_LEFT);
-    {HPEN p=CreatePen(PS_SOLID,1,C_LINE);HGDIOBJ op=SelectObject(dc,p);MoveToEx(dc,14,62,0);LineTo(dc,SIDEW-14,62);SelectObject(dc,op);DeleteObject(p);}
-    txt(dc,L"MENU",24,76,120,16,RGB(85,85,92),fSmall,DT_LEFT);
-    int ny=100;
-    for(int i=0;i<g_navCount;i++){
-        if(i==5){txt(dc,L"SYSTÈME",24,ny+6,120,16,RGB(85,85,92),fSmall,DT_LEFT);ny+=28;}
-        rNav[i]={14,ny,SIDEW-14,ny+40};
-        if(i==g_nav){fillRound(dc,14,ny,SIDEW-28,40,9,RGB(36,14,17));
-            HBRUSH rb=CreateSolidBrush(C_RED);RECT bar={14,ny+6,17,ny+34};FillRect(dc,&bar,rb);DeleteObject(rb);}
-        txt(dc,NAVES[i],46,ny,SIDEW-70,40,i==g_nav?C_TXT:RGB(156,156,164),fNav,DT_LEFT|DT_VCENTER);
-        if(i==1)txt(dc,L"142",0,ny,SIDEW-26,40,C_MUT,fSmall,DT_RIGHT|DT_VCENTER);
-        if(i==3)txt(dc,L"8",0,ny,SIDEW-26,40,C_MUT,fSmall,DT_RIGHT|DT_VCENTER);
-        ny+=42;
+    drawLogo(dc,16,14,38);
+    txt(dc,L"TMS",64,20,60,26,C_TXT,fBrand,DT_LEFT);
+    txt(dc,L"Service's",108,20,120,26,C_RED,fBrand,DT_LEFT);
+    {HPEN p=CreatePen(PS_SOLID,1,C_LINE);HGDIOBJ op=SelectObject(dc,p);MoveToEx(dc,14,60,0);LineTo(dc,SIDEW-14,60);SelectObject(dc,op);DeleteObject(p);}
+    // two sections: MENU PRINCIPAL (0-4) then HARDWARE TOOLS (5-10)
+    struct{const wchar_t*h;int a,b;} secs[2]={{L"MENU PRINCIPAL",0,5},{L"HARDWARE TOOLS",5,11}};
+    int ny=74;
+    for(int s=0;s<2;s++){
+        txt(dc,secs[s].h,24,ny,180,16,RGB(90,90,98),fSmall,DT_LEFT); ny+=24;
+        for(int i=secs[s].a;i<secs[s].b;i++){
+            bool sel=(i==g_nav), hov=(i==g_navHover && !sel);
+            rNav[i]={12,ny,SIDEW-12,ny+38};
+            if(sel){ fillRound(dc,12,ny,SIDEW-24,38,9,RGB(40,15,19));
+                HBRUSH rb=CreateSolidBrush(C_RED);RECT bar={12,ny+8,15,ny+30};FillRect(dc,&bar,rb);DeleteObject(rb);}
+            else if(hov){ fillRound(dc,12,ny,SIDEW-24,38,9,RGB(22,22,27)); }
+            COLORREF icol = sel?C_RED:(hov?C_TXT:RGB(150,150,158));
+            {Graphics gg(dc); navIcon(gg,i,22,ny+10,Color(255,GetRValue(icol),GetGValue(icol),GetBValue(icol)));}
+            txt(dc,NAVES[i],50,ny,SIDEW-76,38,sel?C_TXT:(hov?RGB(210,210,216):RGB(156,156,164)),fNav,DT_LEFT|DT_VCENTER);
+            if(i==1)txt(dc,L"142",0,ny,SIDEW-26,38,C_MUT,fSmall,DT_RIGHT|DT_VCENTER);
+            if(i==3)txt(dc,L"8",0,ny,SIDEW-26,38,C_MUT,fSmall,DT_RIGHT|DT_VCENTER);
+            ny+=42;
+        }
+        ny+=10;
     }
     // ---- topbar ----
     RECT tb={SIDEW,0,cw,TOPH};HBRUSH tbr=CreateSolidBrush(RGB(14,14,16));FillRect(dc,&tb,tbr);DeleteObject(tbr);
     {HPEN p=CreatePen(PS_SOLID,1,C_LINE);HGDIOBJ op=SelectObject(dc,p);MoveToEx(dc,SIDEW,TOPH,0);LineTo(dc,cw,TOPH);SelectObject(dc,op);DeleteObject(p);}
-    // user + logout
-    int lx=cw-130; rLogout={lx,18,cw-24,46};
-    fillRound(dc,lx,18,cw-24-lx,28,8,RGB(20,20,24));strokeRound(dc,lx,18,cw-24-lx,28,8,C_LINE);
-    txt(dc,L"Déconnexion",lx,18,cw-24-lx,28,RGB(178,178,185),fSmall,DT_CENTER|DT_VCENTER);
-    int ax=lx-150; fillRound(dc,ax,14,36,36,36,C_RED2);
-    txt(dc,L"A",ax,14,36,36,RGB(255,255,255),fH,DT_CENTER|DT_VCENTER);
-    txt(dc,L"admin",ax+44,14,110,18,C_TXT,fBold,DT_LEFT);
-    txt(dc,L"Administrateur",ax+44,32,110,16,C_MUT,fSmall,DT_LEFT);
+    // custom window controls (frameless): minimize / maximize-restore / close
+    rWClose={cw-40,6,cw-8,30}; rWMax={cw-76,6,cw-44,30}; rWMin={cw-112,6,cw-80,30};
+    {Graphics gg(dc);gg.SetSmoothingMode(SmoothingModeAntiAlias);
+     Pen gp(Color(255,185,185,192),1.5f);gp.SetStartCap(LineCapRound);gp.SetEndCap(LineCapRound);
+     int my=rWMin.top+(rWMin.bottom-rWMin.top)/2; gg.DrawLine(&gp,rWMin.left+9,my,rWMin.right-9,my); // min
+     if(g_max){ gg.DrawRectangle(&gp,rWMax.left+9,rWMax.top+10,9,9); gg.DrawRectangle(&gp,rWMax.left+12,rWMax.top+7,9,9); }
+     else gg.DrawRectangle(&gp,rWMax.left+10,rWMax.top+8,12,10); // max square
+     Pen xp(Color(255,224,120,126),1.6f);xp.SetStartCap(LineCapRound);xp.SetEndCap(LineCapRound);
+     int cx0=rWClose.left+11,cy0=rWClose.top+8; gg.DrawLine(&xp,cx0,cy0,cx0+10,cy0+10);gg.DrawLine(&xp,cx0,cy0+10,cx0+10,cy0);}
+    // user + logout (left of the window controls)
+    int lx=cw-130-120; rLogout={lx,16,lx+120,44};
+    fillRound(dc,lx,16,120,28,8,RGB(20,20,24));strokeRound(dc,lx,16,120,28,8,C_LINE);
+    txt(dc,L"Déconnexion",lx,16,120,28,RGB(178,178,185),fSmall,DT_CENTER|DT_VCENTER);
+    int ax=lx-150; fillRound(dc,ax,12,36,36,36,C_RED2);
+    txt(dc,L"A",ax,12,36,36,RGB(255,255,255),fH,DT_CENTER|DT_VCENTER);
+    txt(dc,L"admin",ax+44,12,110,18,C_TXT,fBold,DT_LEFT);
+    txt(dc,L"Administrateur",ax+44,30,110,16,C_MUT,fSmall,DT_LEFT);
 
     // ---- content ----
     int px=SIDEW+28, py=TOPH+24, cwid=cw-px-28;
-    txt(dc,NAVES[g_nav],px,py,400,30,C_TXT,fTitle,DT_LEFT);
-    txt(dc,L"TMS  /  Aperçu",px,py+32,300,18,C_MUT,fSmall,DT_LEFT);
-    // export + new btns
-    int bw=160,bx=cw-28-bw; fillRound(dc,bx,py+2,bw,38,9,C_RED);
-    txt(dc,L"+  Nouvelle commande",bx,py+2,bw,38,RGB(255,255,255),fBold,DT_CENTER|DT_VCENTER);
-    int ex=bx-130; fillRound(dc,ex,py+2,120,38,9,C_PANEL);strokeRound(dc,ex,py+2,120,38,9,C_LINE);
-    txt(dc,L"Exporter",ex,py+2,120,38,RGB(214,214,219),fBold,DT_CENTER|DT_VCENTER);
+    bool biz=(g_nav<=4);
+    txt(dc,NAVES[g_nav],px,py,500,30,C_TXT,fTitle,DT_LEFT);
+    std::wstring crumb=std::wstring(L"TMS  /  ")+(biz?L"Gestion":L"Hardware Tools")+L"  /  "+NAVES[g_nav];
+    txt(dc,crumb.c_str(),px,py+34,500,18,C_MUT,fSmall,DT_LEFT);
+    if(biz){ // business action buttons
+        int bw=160,bx=cw-28-bw; fillRound(dc,bx,py+2,bw,38,9,C_RED);
+        txt(dc,L"+  Nouvelle commande",bx,py+2,bw,38,RGB(255,255,255),fBold,DT_CENTER|DT_VCENTER);
+        int ex=bx-130; fillRound(dc,ex,py+2,120,38,9,C_PANEL);strokeRound(dc,ex,py+2,120,38,9,C_LINE);
+        txt(dc,L"Exporter",ex,py+2,120,38,RGB(214,214,219),fBold,DT_CENTER|DT_VCENTER);
+    }
 
-    if(g_nav!=0){ // other pages placeholder
+    if(g_nav>=5){ drawHardwarePage(dc,px,py,cwid,ch,g_nav); return; } // Hardware Tools pages
+
+    if(g_nav!=0){ // business sections placeholder (Clients/Services/Commandes/Factures)
         int yy=py+70; fillRound(dc,px,yy,cwid,ch-yy-30,13,C_PANEL);strokeRound(dc,px,yy,cwid,ch-yy-30,13,C_LINE);
         txt(dc,NAVES[g_nav],px,yy+((ch-yy-30)/2)-24,cwid,28,C_TXT,fH,DT_CENTER);
         txt(dc,L"Section prête à être développée.",px,yy+((ch-yy-30)/2)+6,cwid,20,C_MUT,fBody,DT_CENTER);
@@ -413,12 +600,13 @@ void applyWindowMode(int dash){
     int sw=GetSystemMetrics(SM_CXSCREEN), sh=GetSystemMetrics(SM_CYSCREEN);
     LONG_PTR ex=GetWindowLongPtrW(g_hwnd,GWL_EXSTYLE);
     if(dash){
-        SetWindowLongPtrW(g_hwnd,GWL_EXSTYLE,ex&~WS_EX_LAYERED);   // opaque normal window
-        SetWindowLongPtrW(g_hwnd,GWL_STYLE,WS_OVERLAPPEDWINDOW);
+        SetWindowLongPtrW(g_hwnd,GWL_EXSTYLE,ex&~WS_EX_LAYERED);   // opaque, frameless (no white title bar)
+        SetWindowLongPtrW(g_hwnd,GWL_STYLE,WS_POPUP|WS_MINIMIZEBOX);
         SetWindowRgn(g_hwnd,NULL,TRUE);
+        g_max=0;
         int w=1180,h=760;
         SetWindowPos(g_hwnd,0,(sw-w)/2,(sh-h)/2,w,h,SWP_FRAMECHANGED|SWP_NOZORDER);
-        ShowWindow(g_hwnd,SW_SHOW);InvalidateRect(g_hwnd,0,TRUE);
+        ShowWindow(g_hwnd,SW_SHOW);SetForegroundWindow(g_hwnd);InvalidateRect(g_hwnd,0,TRUE);
     }else{
         SetWindowLongPtrW(g_hwnd,GWL_EXSTYLE,ex|WS_EX_LAYERED);    // per-pixel transparency
         SetWindowLongPtrW(g_hwnd,GWL_STYLE,WS_POPUP);
@@ -455,10 +643,14 @@ void tryLogin(){              // trigger: show loading, then validate
     renderLogin(g_hwnd);
 }
 void doLogout(){
-    g_screen=0;g_nav=0;g_loading=0;
+    g_screen=0;g_nav=0;g_loading=0;g_navHover=-1;
     g_pass[0]=0;g_pwLen=0;
     applyWindowMode(0);
     startFadeIn();
+}
+void toggleMax(HWND h){
+    if(g_max){ShowWindow(h,SW_RESTORE);g_max=0;} else {ShowWindow(h,SW_MAXIMIZE);g_max=1;}
+    InvalidateRect(h,0,TRUE);
 }
 
 LRESULT CALLBACK WndProc(HWND h,UINT m,WPARAM w,LPARAM l){
@@ -484,17 +676,29 @@ LRESULT CALLBACK WndProc(HWND h,UINT m,WPARAM w,LPARAM l){
         }
         return 0;
     case WM_NCHITTEST:{
+        POINT pt={GET_X_LPARAM(l),GET_Y_LPARAM(l)};ScreenToClient(h,&pt);
         // frameless login: drag by the top strip of the card (above the fields, not on buttons)
-        if(g_screen==0){POINT pt={GET_X_LPARAM(l),GET_Y_LPARAM(l)};ScreenToClient(h,&pt);
+        if(g_screen==0){
             if(pt.y<MARGIN+70 && !PtInRect(&rClose,pt) && !PtInRect(&rMin,pt)
-               && !PtInRect(&rEmail,pt) && !PtInRect(&rPass,pt)) return HTCAPTION;}
+               && !PtInRect(&rEmail,pt) && !PtInRect(&rPass,pt)) return HTCAPTION;
+        } else { // dashboard: drag by the top bar / logo area
+            bool onCtl=PtInRect(&rWMin,pt)||PtInRect(&rWMax,pt)||PtInRect(&rWClose,pt)||PtInRect(&rLogout,pt);
+            if(!onCtl && ((pt.y<TOPH && pt.x>SIDEW) || (pt.x<SIDEW && pt.y<60))) return HTCAPTION;
+        }
         return HTCLIENT;}
     case WM_MOUSEMOVE:{
-        if(g_screen==0){POINT pt={GET_X_LPARAM(l),GET_Y_LPARAM(l)};
+        POINT pt={GET_X_LPARAM(l),GET_Y_LPARAM(l)};
+        if(g_screen==0){
             int hv=PtInRect(&rLoginBtn,pt)?1:0;
             BOOL hand=hv||PtInRect(&rLang,pt)||PtInRect(&rForgot,pt)||PtInRect(&rClose,pt)||PtInRect(&rMin,pt);
             SetCursor(LoadCursor(0,hand?IDC_HAND:IDC_ARROW));
-            if(hv!=g_hoverLogin){g_hoverLogin=hv;renderLogin(h);}}
+            if(hv!=g_hoverLogin){g_hoverLogin=hv;renderLogin(h);}
+        } else { // dashboard: sidebar hover + hand cursor on clickables
+            int hv=-1; for(int i=0;i<g_navCount;i++) if(PtInRect(&rNav[i],pt)){hv=i;break;}
+            BOOL hand=(hv>=0)||PtInRect(&rLogout,pt)||PtInRect(&rWMin,pt)||PtInRect(&rWMax,pt)||PtInRect(&rWClose,pt);
+            SetCursor(LoadCursor(0,hand?IDC_HAND:IDC_ARROW));
+            if(hv!=g_navHover){g_navHover=hv;InvalidateRect(h,0,FALSE);}
+        }
         return 0;}
     case WM_LBUTTONDOWN:{
         int x=GET_X_LPARAM(l),y=GET_Y_LPARAM(l);POINT pt={x,y};
@@ -509,13 +713,30 @@ LRESULT CALLBACK WndProc(HWND h,UINT m,WPARAM w,LPARAM l){
             else if(PtInRect(&rForgot,pt)){ShellExecuteW(h,L"open",L"https://discord.gg/tmservice",0,0,SW_SHOWNORMAL);}
         }
         else{
+            if(PtInRect(&rWClose,pt)){DestroyWindow(h);return 0;}
+            if(PtInRect(&rWMin,pt)){ShowWindow(h,SW_MINIMIZE);return 0;}
+            if(PtInRect(&rWMax,pt)){toggleMax(h);return 0;}
             if(PtInRect(&rLogout,pt)){doLogout();return 0;}
             for(int i=0;i<g_navCount;i++)if(PtInRect(&rNav[i],pt)){g_nav=i;InvalidateRect(h,0,TRUE);break;}
         }
         return 0;}
+    case WM_LBUTTONDBLCLK:
+        if(g_screen==1){POINT pt={GET_X_LPARAM(l),GET_Y_LPARAM(l)};
+            if(pt.y<TOPH && pt.x>SIDEW && !PtInRect(&rWMin,pt)&&!PtInRect(&rWMax,pt)&&!PtInRect(&rWClose,pt)&&!PtInRect(&rLogout,pt)) toggleMax(h);}
+        return 0;
     case WM_KEYDOWN:
         if(w==VK_RETURN && g_screen==0 && !g_loading)tryLogin();
         return 0;
+    case WM_GETMINMAXINFO:{
+        MINMAXINFO*mm=(MINMAXINFO*)l;
+        HMONITOR mon=MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST);MONITORINFO mi;mi.cbSize=sizeof(mi);
+        if(GetMonitorInfoW(mon,&mi)){
+            mm->ptMaxPosition.x=mi.rcWork.left-mi.rcMonitor.left;
+            mm->ptMaxPosition.y=mi.rcWork.top-mi.rcMonitor.top;
+            mm->ptMaxSize.x=mi.rcWork.right-mi.rcWork.left;
+            mm->ptMaxSize.y=mi.rcWork.bottom-mi.rcWork.top;}
+        mm->ptMinTrackSize.x=940;mm->ptMinTrackSize.y=620;
+        return 0;}
     case WM_SIZE:
         if(g_screen==1)InvalidateRect(h,0,TRUE);
         return 0;
