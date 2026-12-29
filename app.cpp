@@ -14,6 +14,7 @@
 #include <commctrl.h>
 #include <gdiplus.h>
 #include <iphlpapi.h>
+#include <winioctl.h>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -66,12 +67,13 @@ HFONT fTitle,fH,fBody,fBold,fSmall,fKpi,fBrand,fNav;
 Gdiplus::Font *gfBody=0,*gfBold=0,*gfSmall=0,*gfBtn=0; // GDI+ fonts for layered text
 
 // clickable rects
-#define NAVN 11
+#define NAVN 10
+#define NAV_HW0 4   // first Hardware Tools index
 RECT rLoginBtn, rLogout, rNav[NAVN];
 int  g_navCount = NAVN;
 const wchar_t* NAVES[NAVN] = {
-    L"Tableau de bord",L"Clients",L"Services",L"Commandes",L"Factures",   // MENU PRINCIPAL (0-4)
-    L"Serial Checker",L"ASUS",L"ASRock",L"Gigabyte",L"MSI",L"MAC Address" // HARDWARE TOOLS (5-10)
+    L"Tableau de bord",L"Clients",L"Services",L"Commandes",            // MENU PRINCIPAL (0-3)
+    L"Serial Checker",L"ASUS",L"ASRock",L"Gigabyte",L"MSI",L"MAC Address" // HARDWARE TOOLS (4-9)
 };
 RECT rLang, rForgot, rClose, rMin, rEmail, rPass; int g_lang=0;
 // dashboard frameless window controls
@@ -81,7 +83,10 @@ int g_navHover=-1;          // sidebar hover index
 struct HWInfo{
     std::wstring osName, build, host, user, cpu, ram, machineGuid, volC;
     std::wstring sysMfr, sysProd, boardMfr, boardProd, boardVer, biosVendor, biosVer, biosDate;
-    std::vector<std::wstring> macDesc, macAddr;
+    std::vector<std::wstring> macDesc, macAddr, macTransport;
+    // Serial Checker (bat-style) extras
+    std::vector<std::wstring> diskModel, diskSerial;
+    std::wstring chassisSerial, smbiosUUID, cpuSerial;
     bool ready=false;
 } g_hw;
 const wchar_t* LANGS[4]={L"Français",L"English",L"Español",L"Deutsch"};
@@ -299,6 +304,49 @@ static std::wstring trimws(std::wstring s){
     size_t a=s.find_first_not_of(L" \t"); size_t b=s.find_last_not_of(L" \t");
     if(a==std::wstring::npos) return L"\u2014"; return s.substr(a,b-a+1);
 }
+static std::wstring a2w(const char*s){ if(!s||!*s)return L""; wchar_t b[512]; MultiByteToWideChar(CP_ACP,0,s,-1,b,512); return b; }
+// physical disks: model + serial via IOCTL_STORAGE_QUERY_PROPERTY (no admin needed)
+static void getDisks(){
+    for(int n=0;n<8;n++){
+        wchar_t path[32]; swprintf(path,32,L"\\\\.\\PhysicalDrive%d",n);
+        HANDLE h=CreateFileW(path,0,FILE_SHARE_READ|FILE_SHARE_WRITE,0,OPEN_EXISTING,0,0);
+        if(h==INVALID_HANDLE_VALUE) continue;
+        STORAGE_PROPERTY_QUERY q; ZeroMemory(&q,sizeof(q)); q.PropertyId=StorageDeviceProperty; q.QueryType=PropertyStandardQuery;
+        STORAGE_DESCRIPTOR_HEADER hd; DWORD br=0;
+        if(DeviceIoControl(h,IOCTL_STORAGE_QUERY_PROPERTY,&q,sizeof(q),&hd,sizeof(hd),&br,0) && hd.Size){
+            std::vector<BYTE> buf(hd.Size);
+            if(DeviceIoControl(h,IOCTL_STORAGE_QUERY_PROPERTY,&q,sizeof(q),buf.data(),hd.Size,&br,0)){
+                STORAGE_DEVICE_DESCRIPTOR* d=(STORAGE_DEVICE_DESCRIPTOR*)buf.data();
+                std::wstring model = d->ProductIdOffset? trimws(a2w((char*)buf.data()+d->ProductIdOffset)) : L"\u2014";
+                std::wstring ser   = d->SerialNumberOffset? trimws(a2w((char*)buf.data()+d->SerialNumberOffset)) : L"\u2014";
+                if(model.empty())model=L"\u2014"; if(ser.empty())ser=L"\u2014";
+                g_hw.diskModel.push_back(model); g_hw.diskSerial.push_back(ser);
+            }
+        }
+        CloseHandle(h);
+    }
+}
+// SMBIOS string by index inside one structure
+static std::wstring smbStr(const BYTE* s,int flen,int idx){
+    if(idx<=0) return L"\u2014"; const char* p=(const char*)s+flen;
+    for(int i=1;;i++){ if(*p==0) return L"\u2014"; if(i==idx){std::wstring r=trimws(a2w(p)); return r.empty()?L"\u2014":r;} while(*p)p++; p++; }
+}
+// parse SMBIOS firmware table: baseboard serial (CHASSIS), system UUID (SMBIOS), cpu serial (CPU)
+static void parseSMBIOS(){
+    DWORD sz=GetSystemFirmwareTable('RSMB',0,0,0); if(!sz) return;
+    std::vector<BYTE> raw(sz); if(GetSystemFirmwareTable('RSMB',0,raw.data(),sz)!=sz) return;
+    if(sz<8) return; BYTE* t=raw.data()+8; BYTE* end=raw.data()+sz;
+    while(t+4<=end){ BYTE type=t[0], len=t[1]; if(len<4) break;
+        BYTE* str=t+len; while(str+1<end && !(str[0]==0&&str[1]==0)) str++; str+=2;
+        if(type==1 && len>=0x19){ BYTE* u=t+8;
+            wchar_t b[48]; swprintf(b,48,L"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                u[3],u[2],u[1],u[0],u[5],u[4],u[7],u[6],u[8],u[9],u[10],u[11],u[12],u[13],u[14],u[15]);
+            g_hw.smbiosUUID=b; }
+        if(type==2 && len>=0x08) g_hw.chassisSerial=smbStr(t,len,t[0x07]);
+        if(type==4 && len>=0x21) g_hw.cpuSerial=smbStr(t,len,t[0x20]);
+        t=str;
+    }
+}
 void loadHWInfo(){
     if(g_hw.ready) return;
     const wchar_t* BIOS=L"HARDWARE\\DESCRIPTION\\System\\BIOS";
@@ -332,10 +380,15 @@ void loadHWInfo(){
                     p->Address[0],p->Address[1],p->Address[2],p->Address[3],p->Address[4],p->Address[5]);
                 wchar_t d[256]; MultiByteToWideChar(CP_ACP,0,p->Description,-1,d,256);
                 g_hw.macAddr.push_back(m); g_hw.macDesc.push_back(d);
+                g_hw.macTransport.push_back(std::wstring(L"\\Device\\Tcpip_")+a2w(p->AdapterName));
             }
         }
      }
     }
+    // Serial Checker (bat-style) extras
+    g_hw.chassisSerial=L"\u2014"; g_hw.smbiosUUID=L"\u2014"; g_hw.cpuSerial=L"\u2014";
+    getDisks();
+    parseSMBIOS();
     g_hw.ready=true;
 }
 
@@ -382,18 +435,16 @@ static void navIcon(Graphics&g,int idx,int x,int y,Color c){
         {GraphicsPath gp;gp.AddLine(x+9,y+1,x+17,y+5);gp.AddLine(x+17,y+5,x+17,y+13);gp.AddLine(x+17,y+13,x+9,y+17);
          gp.AddLine(x+9,y+17,x+1,y+13);gp.AddLine(x+1,y+13,x+1,y+5);gp.CloseFigure();g.DrawPath(&p,&gp);
          g.DrawLine(&p,x+1,y+5,x+9,y+9);g.DrawLine(&p,x+17,y+5,x+9,y+9);g.DrawLine(&p,x+9,y+9,x+9,y+17);}break;
-    case 4: // factures: document
-        g.DrawRectangle(&p,x+3,y+1,12,16);g.DrawLine(&p,x+6,y+6,x+12,y+6);g.DrawLine(&p,x+6,y+9,x+12,y+9);g.DrawLine(&p,x+6,y+12,x+10,y+12);break;
-    case 5:{// serial checker: fingerprint
+    case 4:{// serial checker: fingerprint
         for(int i=0;i<4;i++){int r=3+i*3;GraphicsPath gp;gp.AddArc(x+9-r,y+9-r,r*2,r*2,200,140);g.DrawPath(&p,&gp);}break;}
-    case 6: case 9: // ASUS / MSI: chip
+    case 5: case 8: // ASUS / MSI: chip
         g.DrawRectangle(&p,x+4,y+4,10,10);
         for(int i=0;i<3;i++){g.DrawLine(&p,x+6+i*3,y+1,x+6+i*3,y+4);g.DrawLine(&p,x+6+i*3,y+14,x+6+i*3,y+17);
             g.DrawLine(&p,x+1,y+6+i*3,x+4,y+6+i*3);g.DrawLine(&p,x+14,y+6+i*3,x+17,y+6+i*3);}break;
-    case 7: case 8:{// ASRock / Gigabyte: motherboard
+    case 6: case 7:{// ASRock / Gigabyte: motherboard
         g.DrawRectangle(&p,x+1,y+1,16,16);SolidBrush b2(c);
         g.FillRectangle(&b2,x+4,y+4,5,5);g.DrawRectangle(&p,x+11,y+4,3,8);g.DrawLine(&p,x+4,y+12,x+8,y+12);g.DrawLine(&p,x+4,y+14,x+8,y+14);break;}
-    case 10:{// MAC address: network
+    case 9:{// MAC address: network
         g.DrawEllipse(&p,x+7,y+1,4,4);g.DrawEllipse(&p,x,y+13,4,4);g.DrawEllipse(&p,x+14,y+13,4,4);
         g.DrawLine(&p,x+9,y+5,x+2,y+13);g.DrawLine(&p,x+9,y+5,x+16,y+13);break;}
     }
@@ -409,10 +460,23 @@ static void infoRow(HDC dc,int x,int y,int w,const wchar_t*lab,const std::wstrin
     fillRound(dc,cxp,y+5,cwid,24,20,bgc);txt(dc,s,cxp,y+5,cwid,24,sc,fSmall,DT_CENTER|DT_VCENTER);
     HPEN pn=CreatePen(PS_SOLID,1,RGB(30,30,36));HGDIOBJ op=SelectObject(dc,pn);MoveToEx(dc,x+16,y+36,0);LineTo(dc,x+w-14,y+36);SelectObject(dc,op);DeleteObject(pn);
 }
-// renders one hardware-tools page (nav 5..10) into the content area
+// one "bat-style" section: colored title, divider, then value rows
+static void secTitle(HDC dc,int ix,int&y,int iw,const wchar_t*title,COLORREF c){
+    txt(dc,title,ix,y,iw,20,c,fBold,DT_LEFT);y+=22;
+    HPEN pn=CreatePen(PS_SOLID,1,RGB(40,40,46));HGDIOBJ op=SelectObject(dc,pn);
+    MoveToEx(dc,ix,y,0);LineTo(dc,ix+iw,y);SelectObject(dc,op);DeleteObject(pn);y+=8;
+}
+static void kv2(HDC dc,int ix,int&y,int iw,const wchar_t*k,const std::wstring&a,const wchar_t*k2=0,const std::wstring&b=L""){
+    txt(dc,k,ix,y,230,22,C_MUT,fSmall,DT_LEFT);
+    txt(dc,a.c_str(),ix,y+18,iw/2-10,22,C_TXT,fBold,DT_LEFT);
+    if(k2){ txt(dc,k2,ix+iw/2,y,230,22,C_MUT,fSmall,DT_LEFT);
+            txt(dc,b.c_str(),ix+iw/2,y+18,iw/2-10,22,C_TXT,fBold,DT_LEFT); }
+    y+=46;
+}
+// renders one hardware-tools page (nav 4..9) into the content area
 void drawHardwarePage(HDC dc,int px,int py,int cwid,int ch,int nav){
     loadHWInfo();
-    int yy=py+70, ph=ch-yy-30; if(ph<260)ph=260;
+    int yy=py+70, ph=ch-yy-30; if(ph<300)ph=300;
     fillRound(dc,px,yy,cwid,ph,13,C_PANEL);strokeRound(dc,px,yy,cwid,ph,13,C_LINE);
     int ix=px+22, iw=cwid-44, ry=yy+22;
     // card header
@@ -420,32 +484,36 @@ void drawHardwarePage(HDC dc,int px,int py,int cwid,int ch,int nav){
      GraphicsPath gp;roundPath(gp,ix,ry,42,42,10);gg.FillPath(&hb,&gp);
      navIcon(gg,nav,ix+12,ry+12,Color(255,255,47,62));}
     txt(dc,NAVES[nav],ix+56,ry+2,iw-60,22,C_TXT,fH,DT_LEFT);
-    const wchar_t* subs[11]={0,0,0,0,0,
-        L"Empreinte matérielle et identifiants accessibles (lecture seule)",
-        L"Carte mère / BIOS — informations détectées",
-        L"Carte mère / BIOS — informations détectées",
-        L"Carte mère / BIOS — informations détectées",
-        L"Carte mère / BIOS — informations détectées",
-        L"Adaptateurs réseau et adresses physiques détectées"};
-    txt(dc,subs[nav],ix+56,ry+24,iw-60,16,C_MUT,fSmall,DT_LEFT);
-    int y=ry+58;
-    if(nav==5){ // Serial Checker — fingerprint / scan
-        infoRow(dc,ix,y,iw,L"Machine GUID",g_hw.machineGuid,g_hw.machineGuid[0]!=L'\u2014');y+=40;
-        infoRow(dc,ix,y,iw,L"Nº de série volume C:",g_hw.volC);y+=40;
-        infoRow(dc,ix,y,iw,L"Fabricant système",g_hw.sysMfr);y+=40;
-        infoRow(dc,ix,y,iw,L"Modèle système",g_hw.sysProd);y+=40;
-        infoRow(dc,ix,y,iw,L"Processeur",g_hw.cpu);y+=40;
-        infoRow(dc,ix,y,iw,L"Mémoire totale",g_hw.ram);y+=40;
-        infoRow(dc,ix,y,iw,L"Système",g_hw.osName+L"  (build "+g_hw.build+L")");y+=40;
-    } else if(nav==10){ // MAC Address — network
-        if(g_hw.macAddr.empty()){ txt(dc,L"Aucun adaptateur réseau détecté.",ix+18,y,iw-40,24,C_MUT,fBody,DT_LEFT); }
-        else for(size_t i=0;i<g_hw.macAddr.size() && y<yy+ph-50;i++){ infoRow(dc,ix,y,iw,g_hw.macDesc[i].c_str(),g_hw.macAddr[i]);y+=40; }
+    const wchar_t* sub = (nav==4)?L"Sérials matériels de la machine (consultation, lecture seule)"
+        : (nav==9)?L"Adaptateurs réseau et adresses physiques détectées"
+        : L"Carte mère / BIOS — informations détectées";
+    txt(dc,sub,ix+56,ry+24,iw-60,16,C_MUT,fSmall,DT_LEFT);
+    int y=ry+62;
+    const COLORREF C_MAG=RGB(197,107,224);
+    if(nav==4){ // Serial Checker — same categories as the .bat
+        secTitle(dc,ix,y,iw,L"DISK NUMBER",C_RED);
+        if(g_hw.diskModel.empty()) kv2(dc,ix,y,iw,L"Model",L"\u2014",L"SerialNumber",L"\u2014");
+        else for(size_t i=0;i<g_hw.diskModel.size();i++) kv2(dc,ix,y,iw,L"Model",g_hw.diskModel[i],L"SerialNumber",g_hw.diskSerial[i]);
+        secTitle(dc,ix,y,iw,L"MOTHERBOARD",C_MAG);
+        kv2(dc,ix,y,iw,L"Manufacturer",g_hw.sysMfr,L"Model",g_hw.sysProd);
+        secTitle(dc,ix,y,iw,L"CHASSIS",C_GREEN);
+        kv2(dc,ix,y,iw,L"SerialNumber",g_hw.chassisSerial);
+        secTitle(dc,ix,y,iw,L"SMBIOS",C_BLUE);
+        kv2(dc,ix,y,iw,L"UUID",g_hw.smbiosUUID);
+        secTitle(dc,ix,y,iw,L"CPU",C_RED);
+        kv2(dc,ix,y,iw,L"SerialNumber",g_hw.cpuSerial);
+        secTitle(dc,ix,y,iw,L"MAC",C_GREEN);
+        if(g_hw.macAddr.empty()) kv2(dc,ix,y,iw,L"Physical Address",L"\u2014",L"Transport Name",L"\u2014");
+        else for(size_t i=0;i<g_hw.macAddr.size() && y<yy+ph-60;i++) kv2(dc,ix,y,iw,L"Physical Address",g_hw.macAddr[i],L"Transport Name",g_hw.macTransport[i]);
+    } else if(nav==9){ // MAC Address — network
+        if(g_hw.macAddr.empty()){ txt(dc,L"Aucun adaptateur réseau détecté.",ix,y,iw,24,C_MUT,fBody,DT_LEFT); }
+        else for(size_t i=0;i<g_hw.macAddr.size() && y<yy+ph-60;i++) infoRow(dc,ix,y,iw,g_hw.macDesc[i].c_str(),g_hw.macAddr[i]),y+=40;
     } else { // ASUS/ASRock/Gigabyte/MSI — board/BIOS
         const wchar_t* vendor=NAVES[nav];
-        std::wstring mfr=g_hw.boardMfr; std::wstring lo=mfr; for(auto&c:lo)c=towlower(c);
+        std::wstring lo=g_hw.boardMfr; for(auto&c:lo)c=towlower(c);
         std::wstring vlo=vendor; for(auto&c:vlo)c=towlower(c);
-        bool match = lo.find(vlo)!=std::wstring::npos || (vlo==L"asrock"&&lo.find(L"asrock")!=std::wstring::npos);
-        std::wstring det = match?(std::wstring(L"Oui — carte ")+vendor+L" détectée"):std::wstring(L"Non — carte détectée : "+mfr);
+        bool match = lo.find(vlo)!=std::wstring::npos;
+        std::wstring det = match?(std::wstring(L"Oui — carte ")+vendor+L" détectée"):std::wstring(L"Non — carte détectée : "+g_hw.boardMfr);
         infoRow(dc,ix,y,iw,L"Correspondance",det,match);y+=40;
         infoRow(dc,ix,y,iw,L"Fabricant carte mère",g_hw.boardMfr);y+=40;
         infoRow(dc,ix,y,iw,L"Modèle carte mère",g_hw.boardProd);y+=40;
@@ -454,7 +522,7 @@ void drawHardwarePage(HDC dc,int px,int py,int cwid,int ch,int nav){
         infoRow(dc,ix,y,iw,L"Date BIOS",g_hw.biosDate);y+=40;
     }
     txt(dc,L"Consultation et diagnostic uniquement — aucun identifiant matériel n'est modifié.",
-        ix,yy+ph-30,iw,18,RGB(96,96,104),fSmall,DT_LEFT);
+        ix,yy+ph-28,iw,18,RGB(96,96,104),fSmall,DT_LEFT);
 }
 
 void paintDash(HDC dc,RECT cr){
@@ -468,7 +536,7 @@ void paintDash(HDC dc,RECT cr){
     txt(dc,L"Service's",108,20,120,26,C_RED,fBrand,DT_LEFT);
     {HPEN p=CreatePen(PS_SOLID,1,C_LINE);HGDIOBJ op=SelectObject(dc,p);MoveToEx(dc,14,60,0);LineTo(dc,SIDEW-14,60);SelectObject(dc,op);DeleteObject(p);}
     // two sections: MENU PRINCIPAL (0-4) then HARDWARE TOOLS (5-10)
-    struct{const wchar_t*h;int a,b;} secs[2]={{L"MENU PRINCIPAL",0,5},{L"HARDWARE TOOLS",5,11}};
+    struct{const wchar_t*h;int a,b;} secs[2]={{L"MENU PRINCIPAL",0,NAV_HW0},{L"HARDWARE TOOLS",NAV_HW0,NAVN}};
     int ny=74;
     for(int s=0;s<2;s++){
         txt(dc,secs[s].h,24,ny,180,16,RGB(90,90,98),fSmall,DT_LEFT); ny+=24;
@@ -510,7 +578,7 @@ void paintDash(HDC dc,RECT cr){
 
     // ---- content ----
     int px=SIDEW+28, py=TOPH+24, cwid=cw-px-28;
-    bool biz=(g_nav<=4);
+    bool biz=(g_nav<NAV_HW0);
     txt(dc,NAVES[g_nav],px,py,500,30,C_TXT,fTitle,DT_LEFT);
     std::wstring crumb=std::wstring(L"TMS  /  ")+(biz?L"Gestion":L"Hardware Tools")+L"  /  "+NAVES[g_nav];
     txt(dc,crumb.c_str(),px,py+34,500,18,C_MUT,fSmall,DT_LEFT);
@@ -521,9 +589,9 @@ void paintDash(HDC dc,RECT cr){
         txt(dc,L"Exporter",ex,py+2,120,38,RGB(214,214,219),fBold,DT_CENTER|DT_VCENTER);
     }
 
-    if(g_nav>=5){ drawHardwarePage(dc,px,py,cwid,ch,g_nav); return; } // Hardware Tools pages
+    if(g_nav>=NAV_HW0){ drawHardwarePage(dc,px,py,cwid,ch,g_nav); return; } // Hardware Tools pages
 
-    if(g_nav!=0){ // business sections placeholder (Clients/Services/Commandes/Factures)
+    if(g_nav!=0){ // business sections placeholder (Clients/Services/Commandes)
         int yy=py+70; fillRound(dc,px,yy,cwid,ch-yy-30,13,C_PANEL);strokeRound(dc,px,yy,cwid,ch-yy-30,13,C_LINE);
         txt(dc,NAVES[g_nav],px,yy+((ch-yy-30)/2)-24,cwid,28,C_TXT,fH,DT_CENTER);
         txt(dc,L"Section prête à être développée.",px,yy+((ch-yy-30)/2)+6,cwid,20,C_MUT,fBody,DT_CENTER);
